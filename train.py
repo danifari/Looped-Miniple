@@ -9,6 +9,9 @@ import math
 import os
 from pathlib import Path
 import random
+import signal
+import sys
+import threading
 import time
 from typing import Any
 
@@ -1002,222 +1005,264 @@ def main():
                 model_config=asdict(cfg), parameter_summary=param_summary,
                 optimizer_groups=optimizer.parameter_group_summary(), schedule=schedule)
 
-    for step in range(start_step, end_step):
-        lr_stage = "stable" if step < stage1_steps else "decay"
-        if step < mix_start_steps:
-            data_stage = "L2"
-        elif step < stage1_steps:
-            data_stage = "l3_mix_75"
-        else:
-            data_stage = "l3_mix_50"
-        stage = f"{lr_stage}-{data_stage}"
-        if step >= mix_start_steps:
-            pattern = (DecayMixtureLoader.stable_pattern if step < stage1_steps
-                       else DecayMixtureLoader.cooldown_pattern)
-            decay_l3_loader.set_pattern(pattern)
-        active_loader = stage1_loader if step < mix_start_steps else decay_l3_loader
-
-        lr_factor = wsd_lr(
-            step,
-            total_steps,
-            stage1_steps,
-            1.0,
-            warmup_steps,
-        )
-        lr = args.lr * lr_factor
-        for group in optimizer.param_groups:
-            group["lr"] = group.get("initial_lr", args.lr) * lr_factor
-        optimizer.record_diagnostics = (step + 1) % args.log_interval == 0 or step == start_step
-
-        loss_accum = torch.zeros((), device=device, dtype=torch.float32)
-        requested_p = (
-            pr360_candidate_count(
-                step, total_steps, vocab_size,
-                full_start_step=stage1_steps if args.full_softmax_at_decay else None,
-            )
-            if sampled_builder is not None else 0
-        )
-        actual_candidate_counts = []
-        for _ in range(args.grad_accum):
-            actual_p = accumulate_logical_microbatch(
-                model,
-                active_loader,
-                loss_accum,
-                physical_micro_batch=physical_micro_batch,
-                grad_accum=args.grad_accum,
-                device=device,
-                dtype=dtype,
-                scaler=scaler,
-                vocab_size=vocab_size,
-                requested_p=requested_p,
-                sampled_builder=sampled_builder,
-            )
-            actual_candidate_counts.append(actual_p)
-
-        scaler.unscale_(optimizer)
-        is_log_step = (step + 1) % args.log_interval == 0 or step == start_step
-        component_grads = raw_model.component_grad_norms() if is_log_step else {}
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            raw_model.parameters(), args.grad_clip, foreach=(device.type == "cuda"),
-            error_if_nonfinite=True,
-        )
-        recent_clipped.add_((grad_norm > args.grad_clip).float())
-        scaler.step(optimizer)
-        scaler.update()
-        optimizer.zero_grad(set_to_none=True)
-
-        recent_loss.add_(loss_accum)
-        recent_steps += 1
-        window_tokens += tokens_per_step
-
-        if is_log_step:
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            elapsed = time.perf_counter() - window_start
-            tok_s = window_tokens / max(elapsed, 1e-9)
-            avg_loss = float((recent_loss / max(1, recent_steps)).item())
-            clip_fraction = float((recent_clipped / max(1, recent_steps)).item())
-            alpha_info = raw_model.alpha_stats()
-            mem = ""
-            if device.type == "cuda":
-                mem = f" | peak {torch.cuda.max_memory_allocated()/2**30:.2f} GiB"
-                torch.cuda.reset_peak_memory_stats()
-            processed = (step + 1) * tokens_per_step
-            p_min = min(actual_candidate_counts)
-            p_max = max(actual_candidate_counts)
-            softmax_status = (
-                "full" if p_min >= vocab_size else
-                f"P={p_min:,}" if p_min == p_max else f"P={p_min:,}-{p_max:,}"
-            )
-            comp_str = ""
-            if component_grads:
-                comp_str = (
-                    f" [P:{component_grads.get('grad_norm_prelude', 0.0):.2f} "
-                    f"C:{component_grads.get('grad_norm_core', 0.0):.2f} "
-                    f"T:{component_grads.get('grad_norm_tail', 0.0):.2f}]"
-                )
-            print(
-                f"step {step+1:6d}/{total_steps} | {stage:18s} | "
-                f"tokens {processed/1e6:7.1f}M | loss {avg_loss:.4f} | "
-                f"lr {lr:.2e} | grad {float(grad_norm):.2f}{comp_str} (clip {clip_fraction:.0%}) | "
-                f"softmax {softmax_status} | {tok_s:,.0f} tok/s{mem}"
-            )
-            log_metrics(args.out_dir, "train", step=step + 1, tokens=processed,
-                        stage=stage, loss=avg_loss, averaged_steps=recent_steps,
-                        lr=lr, grad_norm=float(grad_norm), clip_fraction=clip_fraction,
-                        tokens_per_second=tok_s,
-                        candidate_min=p_min, candidate_max=p_max,
-                        **{"muon_lr": optimizer.param_groups[0]["lr"],
-                           **component_grads,
-                           **alpha_info,
-                           **optimizer.diagnostics()})
-            recent_loss.zero_()
-            recent_clipped.zero_()
-            recent_steps = 0
-            window_tokens = 0
-            window_start = time.perf_counter()
-
-        if (
-            cfg.core_layers > 0
-            and cfg.num_loops >= 2
-            and args.diag_interval > 0
-            and ((step + 1) % args.diag_interval == 0 or step == start_step or step + 1 == end_step)
-        ):
-            loop_stats = evaluate_loop_diagnostics(raw_model, val_loader, device, dtype)
-            print(
-                f"  loop diag: cos(s1,s2)={loop_stats.get('loop_cos_s1_s2', float('nan')):.4f} | "
-                f"||s2||/||s1||={loop_stats.get('loop_norm_ratio_s2_s1', float('nan')):.4f} | "
-                f"alpha mean={loop_stats.get('alpha_mean', float('nan')):.4f} "
-                f"std={loop_stats.get('alpha_std', float('nan')):.4f} "
-                f"max={loop_stats.get('alpha_max', float('nan')):.4f}"
-            )
-            log_metrics(
-                args.out_dir,
-                "loop_diagnostics",
-                step=step + 1,
-                tokens=(step + 1) * tokens_per_step,
-                **loop_stats,
-            )
-
-        if (args.eval_interval > 0 and (step + 1) % args.eval_interval == 0) or step + 1 == end_step:
-            # Avoid compiling a second train/eval graph and a partial-batch graph.
-            val_loss = evaluate(raw_model, val_loader, args.eval_sequences, device, dtype)
-            print(f"  validation L2 loss: {val_loss:.4f} | ppl {math.exp(min(val_loss, 20)):.2f}")
-            log_metrics(args.out_dir, "validation", step=step + 1,
-                        tokens=(step + 1) * tokens_per_step, loss=val_loss,
-                        perplexity=math.exp(min(val_loss, 20)),
-                        sequences=args.eval_sequences, full_vocabulary=True,
-                        num_loops=cfg.num_loops)
-            if (
-                step + 1 == end_step
-                and args.eval_loop_ablation
-                and cfg.core_layers > 0
-                and cfg.num_loops >= 2
-            ):
-                val_loss_r1 = evaluate(
-                    raw_model, val_loader, args.eval_sequences, device, dtype,
-                    num_loops_override=1,
-                )
+    stop_requested: dict[str, Any] = {"received": False, "signum": None}
+    can_handle_signal = threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+    if can_handle_signal:
+        def _handle_sigterm(signum, _frame):
+            if not stop_requested["received"]:
+                stop_requested["received"] = True
+                stop_requested["signum"] = signum
                 print(
-                    f"  loop ablation (R=1 vs R={cfg.num_loops}): "
-                    f"R=1 loss={val_loss_r1:.4f} (ppl {math.exp(min(val_loss_r1, 20)):.2f}) | "
-                    f"R={cfg.num_loops} loss={val_loss:.4f} (delta={val_loss - val_loss_r1:+.4f})"
+                    f"received signal {signum}; will save recovery checkpoint after current optimizer step",
+                    flush=True,
+                )
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        for step in range(start_step, end_step):
+            lr_stage = "stable" if step < stage1_steps else "decay"
+            if step < mix_start_steps:
+                data_stage = "L2"
+            elif step < stage1_steps:
+                data_stage = "l3_mix_75"
+            else:
+                data_stage = "l3_mix_50"
+            stage = f"{lr_stage}-{data_stage}"
+            if step >= mix_start_steps:
+                pattern = (DecayMixtureLoader.stable_pattern if step < stage1_steps
+                           else DecayMixtureLoader.cooldown_pattern)
+                decay_l3_loader.set_pattern(pattern)
+            active_loader = stage1_loader if step < mix_start_steps else decay_l3_loader
+
+            lr_factor = wsd_lr(
+                step,
+                total_steps,
+                stage1_steps,
+                1.0,
+                warmup_steps,
+            )
+            lr = args.lr * lr_factor
+            for group in optimizer.param_groups:
+                group["lr"] = group.get("initial_lr", args.lr) * lr_factor
+            optimizer.record_diagnostics = (step + 1) % args.log_interval == 0 or step == start_step
+
+            loss_accum = torch.zeros((), device=device, dtype=torch.float32)
+            requested_p = (
+                pr360_candidate_count(
+                    step, total_steps, vocab_size,
+                    full_start_step=stage1_steps if args.full_softmax_at_decay else None,
+                )
+                if sampled_builder is not None else 0
+            )
+            actual_candidate_counts = []
+            for _ in range(args.grad_accum):
+                actual_p = accumulate_logical_microbatch(
+                    model,
+                    active_loader,
+                    loss_accum,
+                    physical_micro_batch=physical_micro_batch,
+                    grad_accum=args.grad_accum,
+                    device=device,
+                    dtype=dtype,
+                    scaler=scaler,
+                    vocab_size=vocab_size,
+                    requested_p=requested_p,
+                    sampled_builder=sampled_builder,
+                )
+                actual_candidate_counts.append(actual_p)
+
+            scaler.unscale_(optimizer)
+            is_log_step = (step + 1) % args.log_interval == 0 or step == start_step
+            component_grads = raw_model.component_grad_norms() if is_log_step else {}
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                raw_model.parameters(), args.grad_clip, foreach=(device.type == "cuda"),
+                error_if_nonfinite=True,
+            )
+            recent_clipped.add_((grad_norm > args.grad_clip).float())
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+
+            recent_loss.add_(loss_accum)
+            recent_steps += 1
+            window_tokens += tokens_per_step
+
+            if is_log_step:
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                elapsed = time.perf_counter() - window_start
+                tok_s = window_tokens / max(elapsed, 1e-9)
+                avg_loss = float((recent_loss / max(1, recent_steps)).item())
+                clip_fraction = float((recent_clipped / max(1, recent_steps)).item())
+                alpha_info = raw_model.alpha_stats()
+                mem = ""
+                if device.type == "cuda":
+                    mem = f" | peak {torch.cuda.max_memory_allocated()/2**30:.2f} GiB"
+                    torch.cuda.reset_peak_memory_stats()
+                processed = (step + 1) * tokens_per_step
+                p_min = min(actual_candidate_counts)
+                p_max = max(actual_candidate_counts)
+                softmax_status = (
+                    "full" if p_min >= vocab_size else
+                    f"P={p_min:,}" if p_min == p_max else f"P={p_min:,}-{p_max:,}"
+                )
+                comp_str = ""
+                if component_grads:
+                    comp_str = (
+                        f" [P:{component_grads.get('grad_norm_prelude', 0.0):.2f} "
+                        f"C:{component_grads.get('grad_norm_core', 0.0):.2f} "
+                        f"T:{component_grads.get('grad_norm_tail', 0.0):.2f}]"
+                    )
+                print(
+                    f"step {step+1:6d}/{total_steps} | {stage:18s} | "
+                    f"tokens {processed/1e6:7.1f}M | loss {avg_loss:.4f} | "
+                    f"lr {lr:.2e} | grad {float(grad_norm):.2f}{comp_str} (clip {clip_fraction:.0%}) | "
+                    f"softmax {softmax_status} | {tok_s:,.0f} tok/s{mem}",
+                    flush=True,
+                )
+                log_metrics(args.out_dir, "train", step=step + 1, tokens=processed,
+                            stage=stage, loss=avg_loss, averaged_steps=recent_steps,
+                            lr=lr, grad_norm=float(grad_norm), clip_fraction=clip_fraction,
+                            tokens_per_second=tok_s,
+                            candidate_min=p_min, candidate_max=p_max,
+                            **{"muon_lr": optimizer.param_groups[0]["lr"],
+                               **component_grads,
+                               **alpha_info,
+                               **optimizer.diagnostics()})
+                recent_loss.zero_()
+                recent_clipped.zero_()
+                recent_steps = 0
+                window_tokens = 0
+                window_start = time.perf_counter()
+
+            if (
+                cfg.core_layers > 0
+                and cfg.num_loops >= 2
+                and args.diag_interval > 0
+                and ((step + 1) % args.diag_interval == 0 or step == start_step or step + 1 == end_step)
+            ):
+                loop_stats = evaluate_loop_diagnostics(raw_model, val_loader, device, dtype)
+                print(
+                    f"  loop diag: cos(s1,s2)={loop_stats.get('loop_cos_s1_s2', float('nan')):.4f} | "
+                    f"||s2||/||s1||={loop_stats.get('loop_norm_ratio_s2_s1', float('nan')):.4f} | "
+                    f"alpha mean={loop_stats.get('alpha_mean', float('nan')):.4f} "
+                    f"std={loop_stats.get('alpha_std', float('nan')):.4f} "
+                    f"max={loop_stats.get('alpha_max', float('nan')):.4f}",
+                    flush=True,
                 )
                 log_metrics(
                     args.out_dir,
-                    "validation_ablation",
+                    "loop_diagnostics",
                     step=step + 1,
                     tokens=(step + 1) * tokens_per_step,
-                    loss_r1=val_loss_r1,
-                    perplexity_r1=math.exp(min(val_loss_r1, 20)),
-                    loss_trained=val_loss,
-                    num_loops_trained=cfg.num_loops,
-                    delta_loss=val_loss - val_loss_r1,
-                    sequences=args.eval_sequences,
-                    full_vocabulary=True,
+                    **loop_stats,
                 )
 
-        if step + 1 == mix_start_steps and mix_start_steps < stage1_steps:
-            branch_path = args.out_dir / "mix_start.pt"
-            save_checkpoint(
-                branch_path, raw_model, optimizer, step,
-                all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder),
-                args, schedule, scaler,
-            )
-            print(f"saved data-mixture branch checkpoint: {branch_path}")
+            if (args.eval_interval > 0 and (step + 1) % args.eval_interval == 0) or step + 1 == end_step:
+                # Avoid compiling a second train/eval graph and a partial-batch graph.
+                val_loss = evaluate(raw_model, val_loader, args.eval_sequences, device, dtype)
+                print(f"  validation L2 loss: {val_loss:.4f} | ppl {math.exp(min(val_loss, 20)):.2f}", flush=True)
+                log_metrics(args.out_dir, "validation", step=step + 1,
+                            tokens=(step + 1) * tokens_per_step, loss=val_loss,
+                            perplexity=math.exp(min(val_loss, 20)),
+                            sequences=args.eval_sequences, full_vocabulary=True,
+                            num_loops=cfg.num_loops)
+                if (
+                    step + 1 == end_step
+                    and args.eval_loop_ablation
+                    and cfg.core_layers > 0
+                    and cfg.num_loops >= 2
+                ):
+                    val_loss_r1 = evaluate(
+                        raw_model, val_loader, args.eval_sequences, device, dtype,
+                        num_loops_override=1,
+                    )
+                    print(
+                        f"  loop ablation (R=1 vs R={cfg.num_loops}): "
+                        f"R=1 loss={val_loss_r1:.4f} (ppl {math.exp(min(val_loss_r1, 20)):.2f}) | "
+                        f"R={cfg.num_loops} loss={val_loss:.4f} (delta={val_loss - val_loss_r1:+.4f})",
+                        flush=True,
+                    )
+                    log_metrics(
+                        args.out_dir,
+                        "validation_ablation",
+                        step=step + 1,
+                        tokens=(step + 1) * tokens_per_step,
+                        loss_r1=val_loss_r1,
+                        perplexity_r1=math.exp(min(val_loss_r1, 20)),
+                        loss_trained=val_loss,
+                        num_loops_trained=cfg.num_loops,
+                        delta_loss=val_loss - val_loss_r1,
+                        sequences=args.eval_sequences,
+                        full_vocabulary=True,
+                    )
 
-        if step + 1 == stage1_steps:
-            branch_path = args.out_dir / "stage1_end.pt"
-            save_checkpoint(
-                branch_path,
-                raw_model,
-                optimizer,
-                step,
-                all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder),
-                args,
-                schedule,
-                scaler,
-            )
-            print(f"saved common stage-1 branch checkpoint: {branch_path}")
+            if step + 1 == mix_start_steps and mix_start_steps < stage1_steps:
+                branch_path = args.out_dir / "mix_start.pt"
+                save_checkpoint(
+                    branch_path, raw_model, optimizer, step,
+                    all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder),
+                    args, schedule, scaler,
+                )
+                print(f"saved data-mixture branch checkpoint: {branch_path}", flush=True)
 
-        if args.save_interval > 0 and (step + 1) % args.save_interval == 0:
-            latest = args.out_dir / "latest.pt"
-            states = all_loader_states(
-                stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder
-            )
-            save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+            if step + 1 == stage1_steps:
+                branch_path = args.out_dir / "stage1_end.pt"
+                save_checkpoint(
+                    branch_path,
+                    raw_model,
+                    optimizer,
+                    step,
+                    all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder),
+                    args,
+                    schedule,
+                    scaler,
+                )
+                print(f"saved common stage-1 branch checkpoint: {branch_path}", flush=True)
+
+            saved_latest_this_step = False
+            if args.save_interval > 0 and (step + 1) % args.save_interval == 0:
+                latest = args.out_dir / "latest.pt"
+                states = all_loader_states(
+                    stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder
+                )
+                save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+                print(f"saved recovery checkpoint: {latest} (step {step + 1})", flush=True)
+                saved_latest_this_step = True
+
+            if stop_requested["received"] and step + 1 < end_step:
+                latest = args.out_dir / "latest.pt"
+                if not saved_latest_this_step:
+                    states = all_loader_states(
+                        stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder
+                    )
+                    save_checkpoint(latest, raw_model, optimizer, step, states, args, schedule, scaler)
+                    print(f"saved recovery checkpoint on signal: {latest} (step {step + 1})", flush=True)
+                log_metrics(
+                    args.out_dir,
+                    "interrupted",
+                    step=step + 1,
+                    tokens=(step + 1) * tokens_per_step,
+                    checkpoint=str(latest),
+                    signal=stop_requested["signum"],
+                )
+                sys.exit(143)
+    finally:
+        if can_handle_signal and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     states = all_loader_states(stage1_loader, decay_l3_loader, decay_l2_loader, val_loader, sampled_builder)
     if end_step < total_steps:
         final_path = args.out_dir / f"pilot_step_{end_step}.pt"
         save_checkpoint(final_path, raw_model, optimizer, end_step - 1, states, args, schedule, scaler)
-        print(f"saved bounded pilot checkpoint: {final_path}")
+        print(f"saved bounded pilot checkpoint: {final_path}", flush=True)
         log_metrics(args.out_dir, "pilot_complete", step=end_step, total_steps=total_steps,
                     tokens=end_step * tokens_per_step, checkpoint=str(final_path))
     else:
         final_path = args.out_dir / "final_l3_mix.pt"
         save_checkpoint(final_path, raw_model, optimizer, total_steps - 1, states, args, schedule, scaler)
-        print(f"saved {final_path}")
+        print(f"saved {final_path}", flush=True)
         log_metrics(args.out_dir, "complete", step=total_steps,
                     tokens=total_steps * tokens_per_step, checkpoint=str(final_path))
 
