@@ -107,18 +107,82 @@ def cached_attention_with_sink(q, k, v, key_cache, value_cache, lengths,
     return (out.float() * mass).to(q.dtype)
 
 
+def _apply_rotary_at_positions(
+    x: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
+    positions: torch.Tensor,
+) -> torch.Tensor:
+    """Apply interleaved RoPE to [B, T, H, D] using per-token [B, T] positions."""
+    cos = cos_table[positions].to(device=x.device, dtype=x.dtype).unsqueeze(2)
+    sin = sin_table[positions].to(device=x.device, dtype=x.dtype).unsqueeze(2)
+    x_even = x[..., 0::2]
+    x_odd = x[..., 1::2]
+    y_even = x_even * cos - x_odd * sin
+    y_odd = x_even * sin + x_odd * cos
+    return torch.stack((y_even, y_odd), dim=-1).flatten(-2)
+
+
+def sdpa_cached_attention_with_sink(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    lengths: torch.Tensor,
+    sink_logits: torch.Tensor,
+    window_left: int = -1,
+    rotary_cos: Optional[torch.Tensor] = None,
+    rotary_sin: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Portable cached GQA attention with sinks for CPU/SDPA verification."""
+    b, t, hq, _ = q.shape
+    hkv = k.shape[2]
+    kv_repeat = hq // hkv
+    positions = (
+        lengths.to(device=q.device, dtype=torch.long)[:, None]
+        + torch.arange(t, device=q.device)[None, :]
+    )
+    if rotary_cos is not None and rotary_sin is not None:
+        q = _apply_rotary_at_positions(q, rotary_cos, rotary_sin, positions)
+        k = _apply_rotary_at_positions(k, rotary_cos, rotary_sin, positions)
+
+    outputs = []
+    for row in range(b):
+        start = int(lengths[row].item())
+        end = start + t
+        key_cache[row, start:end].copy_(k[row])
+        value_cache[row, start:end].copy_(v[row])
+        k_full = key_cache[row : row + 1, :end]
+        v_full = value_cache[row : row + 1, :end]
+        q_sdpa = q[row : row + 1].transpose(1, 2)
+        k_sdpa = k_full.transpose(1, 2).repeat_interleave(kv_repeat, dim=1)
+        v_sdpa = v_full.transpose(1, 2).repeat_interleave(kv_repeat, dim=1)
+        q_pos = torch.arange(start, end, device=q.device)[:, None]
+        k_pos = torch.arange(end, device=q.device)[None, :]
+        mask = k_pos <= q_pos
+        if window_left >= 0:
+            mask = mask & ((q_pos - k_pos) <= window_left)
+        row_out = sdpa_attention_with_sink(
+            q_sdpa, k_sdpa, v_sdpa, sink_logits, mask=mask, dropout_p=0.0
+        )
+        outputs.append(row_out.transpose(1, 2))
+    return torch.cat(outputs, dim=0)
+
+
 def sdpa_attention_with_sink(q, k, v, sink_logits, mask=None, dropout_p=0.0):
     """Portable [B, H, T, D] attention with a zero-valued virtual sink entry."""
     queries, keys = q.shape[-2], k.shape[-2]
     if mask is None:
         mask = torch.ones((queries, keys), device=q.device, dtype=torch.bool).tril()
-    bias = torch.zeros(mask.shape, device=q.device, dtype=sink_logits.dtype)
+    bias = torch.zeros(mask.shape, device=q.device, dtype=q.dtype)
     bias = bias.masked_fill(~mask, float("-inf"))
     # A zero key has score zero; its additive bias is the unscaled sink logit.
     # This column is always visible, including outside the local token window.
+    sink = sink_logits.to(dtype=q.dtype)
     bias = torch.cat((
         bias.expand(q.shape[1], queries, keys),
-        sink_logits[:, None, None].expand(-1, queries, 1),
+        sink[:, None, None].expand(-1, queries, 1),
     ), dim=-1)
     return F.scaled_dot_product_attention(
         q, F.pad(k, (0, 0, 0, 1)), F.pad(v, (0, 0, 0, 1)),

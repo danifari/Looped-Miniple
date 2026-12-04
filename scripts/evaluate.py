@@ -29,16 +29,24 @@ DATASETS = {
 
 
 class MiniPLEHarness(TemplateLM):
-    def __init__(self, checkpoint: Path, data_dir: Path, batch_size: int):
+    def __init__(
+        self,
+        checkpoint: Path,
+        data_dir: Path,
+        batch_size: int,
+        num_loops_override: int | None = None,
+    ):
         super().__init__()
         self._device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         self.batch_size = batch_size
+        self.num_loops_override = num_loops_override
         self.tokenizer, _ = load_fixed_nanochat_tokenizer(data_dir)
         self.bos = self.tokenizer.token_to_id("<|bos|>")
         state = torch.load(checkpoint, map_location="cpu", weights_only=False)
         cfg = MiniPLEConfig.from_checkpoint(state["model_config"])
         cfg.attn_backend = "flash" if self.device.type == "cuda" else "sdpa"
         cfg.gradient_checkpointing = False
+        cfg.core_checkpoint_mode = "none"
         self.model = MiniPLE(cfg)
         self.model.load_state_dict(state["model"], strict=True)
         self.step = int(state["step"]) + 1
@@ -79,7 +87,9 @@ class MiniPLEHarness(TemplateLM):
                 inputs[row, :len(ids)] = torch.tensor(ids, device=self.device)
             with torch.autocast(self.device.type, dtype=torch.bfloat16,
                                 enabled=self.device.type == "cuda"):
-                hidden = self.model._decoder(inputs)
+                hidden = self.model._decoder(
+                    inputs, num_loops_override=self.num_loops_override
+                )
                 selected = torch.cat([
                     hidden[row, len(ids) - len(cont):len(ids)]
                     for row, (_, ids, cont) in enumerate(batch)
@@ -119,11 +129,24 @@ def main():
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--limit", type=int, help="Quick check only; omit for reported scores")
     parser.add_argument("--tasks", nargs="+", choices=DATASETS, default=list(DATASETS))
+    parser.add_argument(
+        "--num-loops-override",
+        type=int,
+        default=None,
+        help="Override Core recurrence count R for ablation (e.g. 1 vs 2 vs 3)",
+    )
     args = parser.parse_args()
     if args.batch_size < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--batch-size and --limit must be positive")
+    if args.num_loops_override is not None and args.num_loops_override < 1:
+        parser.error("--num-loops-override must be >= 1")
     torch.set_float32_matmul_precision("high")
-    model = MiniPLEHarness(args.checkpoint, args.data_dir, args.batch_size)
+    model = MiniPLEHarness(
+        args.checkpoint,
+        args.data_dir,
+        args.batch_size,
+        num_loops_override=args.num_loops_override,
+    )
     manager = TaskManager()
     configs = []
     for task in args.tasks:
@@ -136,9 +159,18 @@ def main():
         random_seed=0, numpy_random_seed=1234, torch_random_seed=1234,
         fewshot_random_seed=1234,
     )
+    effective_loops = (
+        model.model.cfg.num_loops
+        if args.num_loops_override is None
+        else args.num_loops_override
+    )
     report = {
         "checkpoint": str(args.checkpoint),
+        "config_version": model.model.cfg.config_version,
         "step": model.step,
+        "num_loops_configured": model.model.cfg.num_loops,
+        "num_loops_evaluated": effective_loops,
+        "n_effective_layers": model.model.cfg.effective_layers(args.num_loops_override),
         "zero_shot": True,
         "limit": args.limit,
         "dataset_revisions": {DATASETS[t][0]: DATASETS[t][1] for t in args.tasks},

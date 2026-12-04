@@ -31,10 +31,14 @@ def main():
                         help="Reduce to 128 for large batches to bound prompt-processing memory")
     parser.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--num-loops-override", type=int, default=None,
+                        help="Override Core recurrence passes R (adjusts KV-cache slot count)")
     parser.add_argument("--seed", type=int, default=1337)
     args = parser.parse_args()
     if args.max_new_tokens < 1 or args.batch_size < 1 or args.prefill_chunk_size < 1:
         parser.error("Token count, batch size, and prefill chunk size must be positive")
+    if args.num_loops_override is not None and args.num_loops_override < 1:
+        parser.error("--num-loops-override must be >= 1")
     if not torch.cuda.is_available():
         parser.error("Generation requires CUDA and FlashAttention")
     torch.manual_seed(args.seed)
@@ -43,6 +47,7 @@ def main():
     cfg = MiniPLEConfig.from_checkpoint(state["model_config"])
     cfg.attn_backend = "flash"
     cfg.gradient_checkpointing = False
+    cfg.core_checkpoint_mode = "none"
     model = MiniPLE(cfg)
     model.load_state_dict(state["model"], strict=True)
     del state
@@ -56,7 +61,8 @@ def main():
     generator = KVGenerator(model, args.batch_size, temperature=args.temperature, top_k=args.top_k,
                             top_p=args.top_p,
                             compile_decode=args.compile, cuda_graph=args.cuda_graph,
-                            prefill_chunk_size=args.prefill_chunk_size)
+                            prefill_chunk_size=args.prefill_chunk_size,
+                            num_loops_override=args.num_loops_override)
     generator.prepare()
     torch.cuda.synchronize()
     start = time.perf_counter()

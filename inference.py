@@ -17,7 +17,8 @@ class KVGenerator:
     def __init__(self, model: MiniPLE, batch_size: int = 1, *,
                  temperature: float = 1.0, top_k: int = 20, top_p: float = 0.95,
                  compile_decode: bool = True, cuda_graph: bool = True,
-                 prefill_chunk_size: int = 512):
+                 prefill_chunk_size: int = 512,
+                 num_loops_override: int | None = None):
         weight = model.token_embedding.weight
         if not FLASH_ATTN_AVAILABLE or not weight.is_cuda:
             raise ValueError("KVGenerator requires CUDA and the pinned FlashAttention installation")
@@ -36,15 +37,30 @@ class KVGenerator:
         self.prefill_chunk_size = min(prefill_chunk_size, model.cfg.max_seq_len)
         self.compile_decode = compile_decode
         self.use_cuda_graph = cuda_graph
+        self.num_loops_override = num_loops_override
+        self.n_effective_layers = model.cfg.effective_layers(num_loops_override)
         self.lengths = torch.zeros(batch_size, device=weight.device, dtype=torch.int32)
         shape = (batch_size, model.cfg.max_seq_len, model.cfg.n_kv_heads, model.cfg.head_dim)
+        # Allocate one distinct KV slot per effective layer (30 slots for default R=2).
+        # Never share KV slots between Core pass r=0 (2..13) and pass r=1 (14..25).
         self.cache = [(torch.empty(shape, device=weight.device, dtype=weight.dtype),
                        torch.empty(shape, device=weight.device, dtype=weight.dtype))
-                      for _ in model.blocks]
+                      for _ in range(self.n_effective_layers)]
         self.token = torch.zeros((batch_size, 1), device=weight.device, dtype=torch.long)
-        self.decode = (torch.compile(model.forward_cached, fullgraph=True, dynamic=False,
+        if num_loops_override is None:
+            forward_fn = model.forward_cached
+        else:
+            def forward_fn(input_ids, kv_cache, cache_lengths):
+                return model.forward_cached(
+                    input_ids,
+                    kv_cache,
+                    cache_lengths,
+                    num_loops_override=num_loops_override,
+                )
+        self._eager_forward = forward_fn
+        self.decode = (torch.compile(forward_fn, fullgraph=True, dynamic=False,
                                      mode="max-autotune-no-cudagraphs")
-                       if compile_decode else model.forward_cached)
+                       if compile_decode else forward_fn)
         self.graph = None
         self.prepared = False
 
@@ -122,7 +138,7 @@ class KVGenerator:
             # Compile the fixed full-chunk shape once; arbitrary prompt tails
             # stay eager to avoid a new compilation for every prompt length.
             forward = (self.decode if chunk.shape[1] == self.prefill_chunk_size
-                       else self.model.forward_cached)
+                       else self._eager_forward)
             logits = forward(chunk, self.cache, self.lengths)
         self.token.copy_(self._sample(logits))
         output = torch.empty((self.batch_size, max_new_tokens),

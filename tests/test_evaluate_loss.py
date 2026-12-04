@@ -22,9 +22,11 @@ class ValidationContractTests(unittest.TestCase):
     def test_full_vocabulary_loss_is_independent_of_microbatch_and_restores_state(self):
         torch.manual_seed(1337)
         model = MiniPLE(MiniPLEConfig(
-            vocab_size=32, max_seq_len=8, n_layers=1, d_model=8, d_ff=16,
+            vocab_size=32, max_seq_len=8, n_layers=3, d_model=8, d_ff=16,
             n_heads=2, n_kv_heads=1, head_dim=4, local_window=4,
-            attention_pattern="G", ple_dim=4, attn_backend="sdpa", loss_backend="chunked"))
+            attention_pattern="GLG", prelude_layers=1, core_layers=1, tail_layers=1,
+            num_loops=2, core_checkpoint_mode="none",
+            ple_dim=4, attn_backend="sdpa", loss_backend="chunked"))
         model.train()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "val.bin"

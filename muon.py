@@ -180,6 +180,38 @@ class MuonAdamW(torch.optim.Optimizer):
         # Called only at existing logging points, not every update.
         return {name: float(value) for name, value in self._diagnostics.items()}
 
+    def parameter_group_summary(self) -> dict[str, dict[str, int | float]]:
+        """Summarize unique parameter counts by optimizer kind and weight-decay regime."""
+        summary = {
+            "muon": {"params": 0, "tensors": 0},
+            "adamw_wd_pos": {"params": 0, "tensors": 0},
+            "adamw_wd_zero": {"params": 0, "tensors": 0},
+        }
+        for group in self.param_groups:
+            count = sum(p.numel() for p in group["params"])
+            tensors = len(group["params"])
+            if group["kind"] == "muon":
+                bucket = "muon"
+            elif group["weight_decay"] > 0:
+                bucket = "adamw_wd_pos"
+            else:
+                bucket = "adamw_wd_zero"
+            summary[bucket]["params"] += count
+            summary[bucket]["tensors"] += tensors
+        summary["total"] = {
+            "params": (
+                summary["muon"]["params"]
+                + summary["adamw_wd_pos"]["params"]
+                + summary["adamw_wd_zero"]["params"]
+            ),
+            "tensors": (
+                summary["muon"]["tensors"]
+                + summary["adamw_wd_pos"]["tensors"]
+                + summary["adamw_wd_zero"]["tensors"]
+            ),
+        }
+        return summary
+
     def state_dict(self):
         state = super().state_dict()
         state["muon_version"] = 1
