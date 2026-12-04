@@ -18,7 +18,14 @@ sys.path.insert(0, str(ROOT))
 
 from model import AnchorInjection, MiniPLE, MiniPLEConfig
 from muon import MuonAdamW
-from train import MemmapTokenLoader, save_checkpoint, wsd_lr
+from sampled_softmax import CandidateBuilder
+from train import (
+    DecayMixtureLoader,
+    MemmapTokenLoader,
+    accumulate_logical_microbatch,
+    save_checkpoint,
+    wsd_lr,
+)
 
 
 def make_small_looped_config(
@@ -29,7 +36,7 @@ def make_small_looped_config(
     tail_layers: int = 4,
     attention_pattern: str = "GGLLLGLLLGLLLGLLLG",
     num_loops: int = 2,
-    core_checkpoint_mode: str = "core_only",
+    core_checkpoint_mode: str = "none",
     max_seq_len: int = 16,
     local_window: int = 4,
     vocab_size: int = 64,
@@ -83,6 +90,8 @@ class LoopedMiniPLETests(unittest.TestCase):
     def test_1_parameters_initialization_and_optimizer_grouping(self):
         torch.manual_seed(1337)
         cfg = MiniPLEConfig()
+        self.assertEqual(cfg.core_checkpoint_mode, "none")
+        self.assertFalse(cfg.gradient_checkpointing)
         model = MiniPLE(cfg)
 
         # Exact unique parameter count and Track A +-10% size band.
@@ -532,6 +541,190 @@ class LoopedMiniPLETests(unittest.TestCase):
                 self.assertTrue(all(math.isfinite(v) for v in (loss_r1, loss_r2, loss_r3)))
                 self.assertNotAlmostEqual(loss_r1, loss_r2, places=5)
                 self.assertNotAlmostEqual(loss_r2, loss_r3, places=5)
+
+    # ------------------------------------------------------------------
+    # Test 6: Logical batching (20 -> 10+10) exact equivalence & loader parity
+    # ------------------------------------------------------------------
+    def test_6_logical_batching_equivalence_full_and_sampled_softmax(self):
+        cfg = make_small_looped_config(
+            n_layers=6,
+            prelude_layers=1,
+            core_layers=4,
+            tail_layers=1,
+            attention_pattern="GLLLGG",
+            max_seq_len=12,
+            local_window=4,
+            vocab_size=64,
+            core_checkpoint_mode="none",
+        )
+        logical_mb = 4
+        physical_mb = 2  # Mirrors 20 -> 10 + 10 logical batching
+        grad_accum = 4
+        seq_len = 8
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rng = np.random.default_rng(2026)
+            stream_paths = {}
+            for name in ("l2", "qa", "style"):
+                path = root / f"{name}.bin"
+                rng.integers(0, cfg.vocab_size, size=4000, dtype=np.uint16).tofile(path)
+                stream_paths[name] = path
+
+            torch.manual_seed(1337)
+            base_model = MiniPLE(cfg).train()
+            activate_all_residual_branches(base_model, seed=303)
+            init_state = {k: v.clone() for k, v in base_model.state_dict().items()}
+
+            for regime, requested_p in (("full_softmax", 0), ("sampled_softmax", 32)):
+                with self.subTest(regime=regime):
+                    def make_runner():
+                        m = MiniPLE(cfg).train()
+                        m.load_state_dict(init_state, strict=True)
+                        opt = MuonAdamW(
+                            m, lr=6e-4, muon_lr=6e-4, weight_decay=0.1, betas=(0.9, 0.95)
+                        )
+                        mix = DecayMixtureLoader(
+                            MemmapTokenLoader(stream_paths["l2"], logical_mb, seq_len, torch.device("cpu"), seed=10),
+                            MemmapTokenLoader(stream_paths["qa"], logical_mb, seq_len, torch.device("cpu"), seed=20),
+                            MemmapTokenLoader(stream_paths["style"], logical_mb, seq_len, torch.device("cpu"), seed=30),
+                        )
+                        builder = (
+                            CandidateBuilder(
+                                cfg.vocab_size,
+                                candidate_counts=(32, 48),
+                                negative_stride=17,
+                            )
+                            if requested_p > 0 else None
+                        )
+                        scaler = torch.amp.GradScaler("cpu", enabled=False)
+                        return m, opt, mix, builder, scaler
+
+                    model_full, opt_full, mix_full, builder_full, scaler_full = make_runner()
+                    model_split, opt_split, mix_split, builder_split, scaler_split = make_runner()
+
+                    # Observe physical input shapes/storage offsets seen by the split model.
+                    seen_shapes: list[tuple[int, int]] = []
+                    seen_offsets: list[int] = []
+                    orig_forward = model_split.forward
+
+                    def wrapped_forward(x_in, *args, **kwargs):
+                        seen_shapes.append(tuple(x_in.shape))
+                        seen_offsets.append(int(x_in.storage_offset()))
+                        return orig_forward(x_in, *args, **kwargs)
+
+                    model_split.forward = wrapped_forward
+
+                    # Run 3 optimizer steps spanning stable_pattern (2 steps) and cooldown_pattern (1 step).
+                    for step_idx, pattern in enumerate((
+                        DecayMixtureLoader.stable_pattern,
+                        DecayMixtureLoader.stable_pattern,
+                        DecayMixtureLoader.cooldown_pattern,
+                    )):
+                        mix_full.set_pattern(pattern)
+                        mix_split.set_pattern(pattern)
+                        opt_full.zero_grad(set_to_none=True)
+                        opt_split.zero_grad(set_to_none=True)
+                        loss_full = torch.zeros((), dtype=torch.float32)
+                        loss_split = torch.zeros((), dtype=torch.float32)
+                        p_full = []
+                        p_split = []
+
+                        for _ in range(grad_accum):
+                            p_full.append(
+                                accumulate_logical_microbatch(
+                                    model_full,
+                                    mix_full,
+                                    loss_full,
+                                    physical_micro_batch=logical_mb,
+                                    grad_accum=grad_accum,
+                                    device=torch.device("cpu"),
+                                    dtype=torch.float32,
+                                    scaler=scaler_full,
+                                    vocab_size=cfg.vocab_size,
+                                    requested_p=requested_p,
+                                    sampled_builder=builder_full,
+                                )
+                            )
+                            p_split.append(
+                                accumulate_logical_microbatch(
+                                    model_split,
+                                    mix_split,
+                                    loss_split,
+                                    physical_micro_batch=physical_mb,
+                                    grad_accum=grad_accum,
+                                    device=torch.device("cpu"),
+                                    dtype=torch.float32,
+                                    scaler=scaler_split,
+                                    vocab_size=cfg.vocab_size,
+                                    requested_p=requested_p,
+                                    sampled_builder=builder_split,
+                                )
+                            )
+
+                        # Candidate counts, loss, gradients, loader state, and candidate builder state must match.
+                        self.assertEqual(p_full, p_split)
+                        self.assertAlmostEqual(
+                            float(loss_full.item()),
+                            float(loss_split.item()),
+                            places=5,
+                            msg=f"Loss mismatch at step {step_idx} ({regime})",
+                        )
+                        for (na, pa), (nb, pb) in zip(
+                            model_full.named_parameters(), model_split.named_parameters()
+                        ):
+                            self.assertEqual(na, nb)
+                            self.assertIsNotNone(pa.grad)
+                            self.assertIsNotNone(pb.grad)
+                            diff = (pa.grad - pb.grad).abs().max().item()
+                            self.assertLess(
+                                diff,
+                                1e-5,
+                                f"Grad mismatch for {na} at step {step_idx} ({regime}): {diff}",
+                            )
+
+                        self.assertEqual(mix_full.state_dict(), mix_split.state_dict())
+                        if builder_full is not None:
+                            self.assertEqual(builder_full.state_dict(), builder_split.state_dict())
+
+                        torch.nn.utils.clip_grad_norm_(model_full.parameters(), 1.0, error_if_nonfinite=True)
+                        torch.nn.utils.clip_grad_norm_(model_split.parameters(), 1.0, error_if_nonfinite=True)
+                        opt_full.step()
+                        opt_split.step()
+
+                        for (na, pa), (nb, pb) in zip(
+                            model_full.named_parameters(), model_split.named_parameters()
+                        ):
+                            self.assertEqual(na, nb)
+                            diff = (pa - pb).abs().max().item()
+                            self.assertLess(
+                                diff,
+                                1e-5,
+                                f"Weight mismatch for {na} after step {step_idx} ({regime}): {diff}",
+                            )
+
+                    # Every physical pass saw shape (physical_mb, seq_len) with storage_offset == 0.
+                    expected_passes = 3 * grad_accum * (logical_mb // physical_mb)
+                    self.assertEqual(len(seen_shapes), expected_passes)
+                    self.assertTrue(all(s == (physical_mb, seq_len) for s in seen_shapes))
+                    self.assertTrue(all(off == 0 for off in seen_offsets))
+
+            # Reject non-divisible physical_micro_batch.
+            bad_loader = MemmapTokenLoader(
+                stream_paths["l2"], logical_mb, seq_len, torch.device("cpu"), seed=99
+            )
+            with self.assertRaisesRegex(ValueError, "evenly divisible"):
+                accumulate_logical_microbatch(
+                    base_model,
+                    bad_loader,
+                    torch.zeros((), dtype=torch.float32),
+                    physical_micro_batch=3,
+                    grad_accum=2,
+                    device=torch.device("cpu"),
+                    dtype=torch.float32,
+                    scaler=torch.amp.GradScaler("cpu", enabled=False),
+                    vocab_size=cfg.vocab_size,
+                )
 
 
 if __name__ == "__main__":

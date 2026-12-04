@@ -155,6 +155,16 @@ def parse_args():
     p.add_argument("--mix-start-tokens", type=int, default=1_500_000_000,
                    help="Switch from L2-only to the 75/12.5/12.5 mixture after this many tokens")
     p.add_argument("--micro-batch", type=int, default=20)
+    p.add_argument(
+        "--physical-micro-batch",
+        type=int,
+        default=None,
+        help=(
+            "Physical chunk size splitting each logical --micro-batch (must divide --micro-batch, "
+            "e.g. 10 for 10+10 logical batching) while preserving DecayMixtureLoader source order "
+            "and sampled-softmax candidate sets"
+        ),
+    )
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--seq-len", type=int, default=2048)
 
@@ -228,8 +238,8 @@ def parse_args():
     p.add_argument(
         "--core-checkpoint-mode",
         choices=["none", "core_pass0", "core_only", "all"],
-        default="core_only",
-        help="Selective gradient checkpointing (always use_reentrant=False)",
+        default="none",
+        help="Selective gradient checkpointing (always use_reentrant=False; default none)",
     )
     p.add_argument(
         "--diag-interval",
@@ -538,6 +548,89 @@ def log_metrics(out_dir: Path, event: str, **values) -> None:
         stream.write(json.dumps(record, allow_nan=False) + "\n")
 
 
+def accumulate_logical_microbatch(
+    model,
+    active_loader,
+    loss_accum: torch.Tensor,
+    *,
+    physical_micro_batch: int,
+    grad_accum: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    scaler,
+    vocab_size: int,
+    requested_p: int = 0,
+    sampled_builder: CandidateBuilder | None = None,
+) -> int:
+    """Run one logical microbatch (split into equal physical chunks) and accumulate gradients.
+
+    Loader consumption (including DecayMixtureLoader source selection) and sampled-softmax
+    candidate construction happen once per logical microbatch so splitting e.g. 20 -> 10+10
+    preserves exact data ordering, candidate sets, and gradient equivalence.
+    """
+    candidates = None
+    target_pos = None
+    if requested_p:
+        if sampled_builder is None:
+            raise ValueError("sampled_builder is required when requested_p > 0")
+        x, y, cpu_targets = active_loader.next_batch(return_cpu_targets=True)
+        candidates_np, target_pos_np, actual_p = sampled_builder.build(
+            requested_p, cpu_targets
+        )
+        if candidates_np is not None:
+            candidates = torch.from_numpy(candidates_np)
+            target_pos = torch.from_numpy(target_pos_np)
+            if device.type == "cuda":
+                candidates = candidates.pin_memory()
+                target_pos = target_pos.pin_memory()
+            candidates = candidates.to(device, non_blocking=(device.type == "cuda"))
+            target_pos = target_pos.to(
+                device, non_blocking=(device.type == "cuda")
+            ).view(x.size(0), x.size(1))
+    else:
+        x, y = active_loader.next_batch()
+        actual_p = vocab_size
+
+    logical_batch = x.size(0)
+    if physical_micro_batch <= 0 or logical_batch % physical_micro_batch != 0:
+        raise ValueError(
+            f"logical batch size ({logical_batch}) must be evenly divisible by "
+            f"physical_micro_batch ({physical_micro_batch})"
+        )
+    splits = logical_batch // physical_micro_batch
+    loss_divisor = grad_accum * splits
+
+    for chunk_idx in range(splits):
+        if splits > 1:
+            start = chunk_idx * physical_micro_batch
+            end = start + physical_micro_batch
+            # Clone small index tensors so every physical chunk has storage_offset == 0
+            # and avoids secondary torch.compile(dynamic=False) graph specializations.
+            x_chunk = x[start:end].clone()
+            y_chunk = y[start:end].clone()
+            t_chunk = target_pos[start:end].clone() if target_pos is not None else None
+        else:
+            x_chunk = x
+            y_chunk = y
+            t_chunk = target_pos
+
+        with autocast_context(device, dtype):
+            if candidates is not None:
+                loss = model(
+                    x_chunk,
+                    y_chunk,
+                    sampled_candidates=candidates,
+                    sampled_targets=t_chunk,
+                ) / loss_divisor
+            else:
+                loss = model(x_chunk, y_chunk) / loss_divisor
+        loss_accum.add_(loss.detach().float())
+        scaler.scale(loss).backward()
+        del loss
+
+    return actual_p
+
+
 def main():
     args = parse_args()
     meta = load_metadata(args.data_dir)
@@ -549,6 +642,20 @@ def main():
                  "log_interval", "ce_chunk_size"):
         if getattr(args, name) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    physical_micro_batch = (
+        args.micro_batch if args.physical_micro_batch is None else args.physical_micro_batch
+    )
+    if physical_micro_batch <= 0 or physical_micro_batch > args.micro_batch:
+        raise ValueError(
+            f"--physical-micro-batch ({physical_micro_batch}) must be between 1 and "
+            f"--micro-batch ({args.micro_batch})"
+        )
+    if args.micro_batch % physical_micro_batch != 0:
+        raise ValueError(
+            f"--micro-batch ({args.micro_batch}) must be evenly divisible by "
+            f"--physical-micro-batch ({physical_micro_batch})"
+        )
+    micro_batch_splits = args.micro_batch // physical_micro_batch
     if args.max_steps is not None and args.max_steps <= 0:
         raise ValueError("--max-steps must be positive")
     if args.diag_interval < 0:
@@ -622,6 +729,7 @@ def main():
         f"looped init/memory: anchor_init_alpha={cfg.anchor_init_alpha}; "
         f"core_post_norm_init={cfg.core_post_norm_init}; "
         f"core_checkpoint_mode={cfg.core_checkpoint_mode}; "
+        f"grad_checkpointing={cfg.gradient_checkpointing}; "
         f"kv_cache_slots={cfg.n_effective_layers}"
     )
     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
@@ -723,6 +831,8 @@ def main():
     schedule = {
         "data_fingerprint": data_fingerprint,
         "micro_batch": args.micro_batch,
+        "physical_micro_batch": physical_micro_batch,
+        "micro_batch_splits": micro_batch_splits,
         "grad_accum": args.grad_accum,
         "seq_len": args.seq_len,
         "tokens_per_step": tokens_per_step,
@@ -749,7 +859,11 @@ def main():
         "dtype": str(dtype),
     }
 
-    print(f"effective tokens/update: {tokens_per_step:,}")
+    print(
+        f"effective tokens/update: {tokens_per_step:,} "
+        f"(logical micro_batch={args.micro_batch}, physical_micro_batch={physical_micro_batch} "
+        f"[{micro_batch_splits}x{physical_micro_batch}], grad_accum={args.grad_accum})"
+    )
     print(
         f"stable LR: {stage1_steps:,} steps ({stage1_scheduled_tokens:,} predicted tokens; "
         f"requested {stage1_tokens:,})"
@@ -833,6 +947,13 @@ def main():
                 raise ValueError(
                     f"Resume peak-LR mismatch: checkpoint={ckpt_lr}, current={schedule['lr']}. "
                     "Keep --lr unchanged when resuming/branching."
+                )
+            ckpt_phys_mb = ckpt_schedule.get("physical_micro_batch")
+            if ckpt_phys_mb is not None and int(ckpt_phys_mb) != physical_micro_batch:
+                print(
+                    f"note: resuming with physical_micro_batch={physical_micro_batch} "
+                    f"(checkpoint used {ckpt_phys_mb}); logical geometry "
+                    f"{args.micro_batch}x{args.grad_accum} unchanged"
                 )
         start_step = int(ckpt["step"]) + 1
         restore_loader_states(
@@ -918,34 +1039,20 @@ def main():
         )
         actual_candidate_counts = []
         for _ in range(args.grad_accum):
-            if requested_p:
-                x, y, cpu_targets = active_loader.next_batch(return_cpu_targets=True)
-                candidates_np, target_pos_np, actual_p = sampled_builder.build(
-                    requested_p, cpu_targets
-                )
-                actual_candidate_counts.append(actual_p)
-                if candidates_np is not None:
-                    candidates = torch.from_numpy(candidates_np)
-                    target_pos = torch.from_numpy(target_pos_np)
-                    if device.type == "cuda":
-                        candidates = candidates.pin_memory()
-                        target_pos = target_pos.pin_memory()
-                    candidates = candidates.to(device, non_blocking=(device.type == "cuda"))
-                    target_pos = target_pos.to(device, non_blocking=(device.type == "cuda"))
-                    with autocast_context(device, dtype):
-                        loss = model(
-                            x, y, sampled_candidates=candidates, sampled_targets=target_pos
-                        ) / args.grad_accum
-                else:
-                    with autocast_context(device, dtype):
-                        loss = model(x, y) / args.grad_accum
-            else:
-                x, y = active_loader.next_batch()
-                actual_candidate_counts.append(vocab_size)
-                with autocast_context(device, dtype):
-                    loss = model(x, y) / args.grad_accum
-            loss_accum.add_(loss.detach().float())
-            scaler.scale(loss).backward()
+            actual_p = accumulate_logical_microbatch(
+                model,
+                active_loader,
+                loss_accum,
+                physical_micro_batch=physical_micro_batch,
+                grad_accum=args.grad_accum,
+                device=device,
+                dtype=dtype,
+                scaler=scaler,
+                vocab_size=vocab_size,
+                requested_p=requested_p,
+                sampled_builder=sampled_builder,
+            )
+            actual_candidate_counts.append(actual_p)
 
         scaler.unscale_(optimizer)
         is_log_step = (step + 1) % args.log_interval == 0 or step == start_step

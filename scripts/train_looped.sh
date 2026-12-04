@@ -16,7 +16,8 @@ warmup_tokens="${WARMUP_TOKENS:-73728000}"
 lr="${LR:-6e-4}"
 muon_lr="${MUON_LR:-6e-4}"
 grad_clip="${GRAD_CLIP:-1.0}"
-core_checkpoint_mode="${CORE_CHECKPOINT_MODE:-core_only}"
+physical_micro_batch="${PHYSICAL_MICRO_BATCH:-10}"
+core_checkpoint_mode="${CORE_CHECKPOINT_MODE:-none}"
 anchor_init_alpha="${ANCHOR_INIT_ALPHA:-0.1}"
 core_post_norm_init="${CORE_POST_NORM_INIT:-0.15}"
 diag_interval="${DIAG_INTERVAL:-250}"
@@ -77,7 +78,7 @@ fi
 "$python_bin" -u train.py --data-dir "$data_dir" --out-dir "$out_dir" \
   --stage1-tokens "$stage1_tokens" --decay-tokens "$decay_tokens" \
   --mix-start-tokens "$mix_start_tokens" \
-  --micro-batch 20 --grad-accum 4 --seq-len 2048 \
+  --micro-batch 20 --physical-micro-batch "$physical_micro_batch" --grad-accum 4 --seq-len 2048 \
   --lr "$lr" --muon-lr "$muon_lr" --warmup-tokens "$warmup_tokens" \
   --grad-clip "$grad_clip" \
   --prelude-layers 2 --core-layers 12 --tail-layers 4 --num-loops 2 \

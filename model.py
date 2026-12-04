@@ -53,7 +53,7 @@ class MiniPLEConfig:
     anchor_init_alpha: float = 0.1
     core_post_norm_init: float = 0.15
     # Selective checkpointing mode: "none" | "core_pass0" | "core_only" | "all"
-    core_checkpoint_mode: str = "core_only"
+    core_checkpoint_mode: str = "none"
 
     # Gemma-4-inspired per-layer token memory.
     ple_dim: int = 64
