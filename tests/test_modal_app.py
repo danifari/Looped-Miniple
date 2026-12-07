@@ -151,12 +151,32 @@ class ModalAppTests(unittest.TestCase):
                 ("fresh", None),
             )
 
-            # Existing metrics without latest.pt refuses overwrite
+            # Existing metrics without latest.pt:
+            # - auto_resume=True restarts cleanly after archiving pre-checkpoint logs
+            # - auto_resume=False refuses overwrite
+            # - status=="complete" refuses overwrite even with auto_resume=True
             (out_dir / "metrics.jsonl").write_text("{}\n")
+            (out_dir / "status").write_text("training\n")
+            self.assertEqual(
+                self.mod.resolve_resume_checkpoint(
+                    out_dir, max_steps=None, auto_resume=True, resume_checkpoint=None
+                ),
+                ("restart_pre_checkpoint", None),
+            )
+            with self.assertRaises(RuntimeError):
+                self.mod.resolve_resume_checkpoint(
+                    out_dir, max_steps=None, auto_resume=False, resume_checkpoint=None
+                )
+            (out_dir / "status").write_text("complete\n")
             with self.assertRaises(RuntimeError):
                 self.mod.resolve_resume_checkpoint(
                     out_dir, max_steps=None, auto_resume=True, resume_checkpoint=None
                 )
+            (out_dir / "status").write_text("training\n")
+            archived = self.mod.archive_pre_checkpoint_logs(out_dir, stamp="20261204T200000Z")
+            self.assertEqual([p.name for p in archived], ["metrics.preempted_20261204T200000Z.jsonl"])
+            self.assertFalse((out_dir / "metrics.jsonl").exists())
+            (out_dir / "metrics.jsonl").write_text("{}\n")
 
             # latest.pt triggers auto-resume when enabled, refuses when disabled
             latest = out_dir / "latest.pt"

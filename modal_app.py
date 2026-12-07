@@ -183,11 +183,13 @@ def resolve_resume_checkpoint(
     auto_resume: bool,
     resume_checkpoint: Optional[str],
 ) -> tuple[str, Optional[Path]]:
-    """Decide whether a run is complete, should resume, or starts fresh.
+    """Decide whether a run is complete, should resume, restart pre-checkpoint, or start fresh.
 
     Returns (status, resume_path) where status is one of:
     - "already_complete": target checkpoint already exists; do not re-run.
     - "resume": resume from returned checkpoint path.
+    - "restart_pre_checkpoint": prior attempt died/preempted before saving latest.pt;
+      archive prior partial logs and restart cleanly from step 0.
     - "fresh": start a fresh run from random initialization.
     """
     if max_steps is None and (out_dir / "final_l3_mix.pt").exists():
@@ -209,12 +211,39 @@ def resolve_resume_checkpoint(
     if auto_resume and latest.is_file():
         return "resume", latest
 
-    if (out_dir / "metrics.jsonl").exists() or latest.exists():
+    has_metrics = (out_dir / "metrics.jsonl").exists()
+    if auto_resume and has_metrics and not latest.exists():
+        status_path = out_dir / "status"
+        status_text = status_path.read_text().strip() if status_path.is_file() else ""
+        if status_text != "complete":
+            return "restart_pre_checkpoint", None
+
+    if has_metrics or latest.exists():
         raise RuntimeError(
             f"Output directory {out_dir} already contains training artifacts. "
             "Use a fresh --run-name or keep --auto-resume enabled (or pass --resume-checkpoint)."
         )
     return "fresh", None
+
+
+def archive_pre_checkpoint_logs(out_dir: Path, *, stamp: Optional[str] = None) -> list[Path]:
+    """Preserve logs from a pre-checkpoint preempted attempt before restarting at step 0."""
+    tag = stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    archived: list[Path] = []
+    for filename in ("metrics.jsonl", "train.log"):
+        src = out_dir / filename
+        if not src.is_file():
+            continue
+        stem = src.stem
+        suffix = src.suffix
+        dst = out_dir / f"{stem}.preempted_{tag}{suffix}"
+        counter = 1
+        while dst.exists():
+            dst = out_dir / f"{stem}.preempted_{tag}_{counter}{suffix}"
+            counter += 1
+        os.replace(src, dst)
+        archived.append(dst)
+    return archived
 
 
 def build_train_command(
@@ -540,7 +569,6 @@ def smoke_check(run_unit_tests: bool = True) -> dict[str, Any]:
     image=train_image,
     cpu=4.0,
     memory=8192,
-    ephemeral_disk=32768,
     timeout=3600,
     volumes={DATA_MOUNT: data_vol},
     single_use_containers=True,
@@ -603,7 +631,6 @@ def prepare_data(force: bool = False) -> dict[str, Any]:
     gpu=DEFAULT_GPU,
     cpu=6.0,
     memory=24576,
-    ephemeral_disk=32768,
     timeout=86400,
     single_use_containers=True,
     retries=modal.Retries(max_retries=3, initial_delay=5.0, backoff_coefficient=1.0),
@@ -641,7 +668,7 @@ def train_looped(
     eval_interval: int = 250,
     eval_sequences: int = 128,
     eval_loop_ablation: bool = True,
-    save_interval: int = 500,
+    save_interval: int = 250,
     seed: int = 1337,
     max_steps: Optional[int] = None,
     auto_resume: bool = True,
@@ -680,6 +707,16 @@ def train_looped(
     if state == "already_complete":
         print(f"[modal] Run already completed ({resume_path}); skipping.", flush=True)
         return {"status": "already_complete", "run_name": run_name, "checkpoint": str(resume_path)}
+
+    if state == "restart_pre_checkpoint":
+        archived = archive_pre_checkpoint_logs(out_dir)
+        archived_names = ", ".join(p.name for p in archived) or "none"
+        print(
+            "[modal] Prior attempt was interrupted before saving latest.pt; "
+            f"preserved interrupted logs ({archived_names}) and restarting cleanly from step 0.",
+            flush=True,
+        )
+        runs_vol.commit()
 
     assert torch.cuda.is_available(), "CUDA GPU is required for training"
     props = torch.cuda.get_device_properties(0)
@@ -831,7 +868,9 @@ def train_looped(
                     elif not cache_committed and not cold_compile_cache and line.startswith("step "):
                         cache_vol.commit()
                         cache_committed = True
-            except (KeyboardInterrupt, _PreemptionSignal) as exc:
+            except BaseException as exc:
+                # Catches KeyboardInterrupt, _PreemptionSignal, and modal.exception.InputCancellation
+                # (which inherits from BaseException, not Exception).
                 interrupted = True
                 print(
                     f"\n[modal] Caught {type(exc).__name__}; forwarding SIGTERM to train.py "
@@ -1035,7 +1074,7 @@ def main(
     max_steps: Optional[int] = None,
     physical_micro_batch: int = 10,
     core_checkpoint_mode: str = "none",
-    save_interval: int = 500,
+    save_interval: int = 250,
     lr: float = 6e-4,
     muon_lr: float = 6e-4,
     warmup_tokens: int = 73_728_000,
@@ -1113,9 +1152,18 @@ def main(
         )
         if spawn:
             call = fn.spawn(**kwargs)
-            print(f"[modal] Spawned train_looped: {call.object_id}")
-            print(f"[modal] Track logs in Modal dashboard or run: modal app logs {APP_NAME}")
+            print(f"[modal] Spawned train_looped in background: {call.object_id}")
+            print(
+                "[modal] Safe to close this terminal (ensure you launched with `modal run --detach`). "
+                f"Follow logs in the Modal dashboard or run: modal app logs {APP_NAME}"
+            )
         else:
+            print(
+                "[modal] Streaming live logs via .remote(). Keep this terminal open; "
+                "to run in the background and close the terminal safely, pass BOTH "
+                "`modal run --detach` AND `--spawn`.",
+                flush=True,
+            )
             res = fn.remote(**kwargs)
             print(json.dumps(res, indent=2))
         return
@@ -1133,7 +1181,11 @@ def main(
         )
         if spawn:
             call = fn.spawn(**kwargs)
-            print(f"[modal] Spawned evaluate_run: {call.object_id}")
+            print(f"[modal] Spawned evaluate_run in background: {call.object_id}")
+            print(
+                "[modal] Safe to close this terminal (ensure you launched with `modal run --detach`). "
+                f"Follow logs in the Modal dashboard or run: modal app logs {APP_NAME}"
+            )
         else:
             res = fn.remote(**kwargs)
             print(json.dumps(res, indent=2))

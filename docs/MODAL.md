@@ -12,8 +12,8 @@ This guide explains how to run the Track A **Looped MiniPLE (Middle-Cycle R=2)**
 - **Fast local-SSD data staging**: copies the 6.02 GB corpus from the persistent Volume to `/tmp/ultrafineweb_3b` at container start so `MemmapTokenLoader` (`np.memmap`) reads from local NVMe instead of FUSE.
 - **Preemption & 24h timeout resilience**:
   - Isolates `train.py` in its own session and translates Modal `SIGINT`/`SIGTERM` into a graceful `SIGTERM` handled by `train.py` (which finishes the current step, writes `latest.pt` atomically, logs an `interrupted` event, and exits cleanly with code `143`).
-  - Commits `miniple-runs` immediately after every checkpoint write (`--save-interval 500` by default) and on shutdown.
-  - Automatically resumes from `latest.pt` on Modal retry or manual re-launch, and skips already completed runs (`final_l3_mix.pt` / `pilot_step_<N>.pt`).
+  - Commits `miniple-runs` immediately after every checkpoint write (`--save-interval 250` by default) and on shutdown.
+  - Automatically resumes from `latest.pt` on Modal retry or manual re-launch; if preempted before the first `latest.pt` was written, archives prior partial logs (`metrics.preempted_*.jsonl`, `train.preempted_*.log`) and restarts cleanly from step 0. Skips already completed runs (`final_l3_mix.pt` / `pilot_step_<N>.pt`).
 
 ## GPU selection & scientific protocol notes
 
@@ -68,27 +68,31 @@ modal run modal_app.py --action train \
 
 Check peak VRAM, `tok/s`, loop diagnostics, and saved `pilot_step_50.pt`.
 
-### 5. Launch the full 3B training run (`--detach`)
+### 5. Launch the full 3B training run in background (`--detach --spawn`)
 
-Use `--detach` so closing your laptop or terminal never interrupts the remote job:
+Use **both** `--detach` (keeps the Modal app alive after the local CLI exits) **and** `--spawn` (submits the remote task asynchronously and exits cleanly instead of holding an open `.remote()` RPC that closing the terminal would cancel):
 
 ```bash
 modal run --detach modal_app.py --action train \
+  --spawn \
   --gpu L40S \
   --run-name looped_miniple_3b_seed1337 \
   --physical-micro-batch 20 \
-  --save-interval 500
+  --save-interval 250
 ```
 
 If you prefer a 24 GB GPU closer to RTX 3090 VRAM:
 
 ```bash
 modal run --detach modal_app.py --action train \
+  --spawn \
   --gpu A10G \
   --run-name looped_miniple_3b_seed1337 \
   --physical-micro-batch 10 \
-  --save-interval 500
+  --save-interval 250
 ```
+
+Once it prints `Spawned train_looped in background: fc-...` and returns to your shell prompt, you can safely close the terminal or turn off your computer. Monitor logs anytime via the Modal web dashboard or `modal app logs looped-miniple`.
 
 If a run stops at Modal's 24h limit or after retries are exhausted, re-running the **exact same command** automatically resumes from `latest.pt`.
 
@@ -96,6 +100,7 @@ If a run stops at Modal's 24h limit or after retries are exhausted, re-running t
 
 ```bash
 MODAL_HF_SECRET=hf-secret modal run --detach modal_app.py --action eval \
+  --spawn \
   --gpu L40S \
   --run-name looped_miniple_3b_seed1337 \
   --loss-batch-size 20 \
