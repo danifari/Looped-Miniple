@@ -116,7 +116,9 @@ def main():
         "attention_backend": cfg.attn_backend, "loss_backend": cfg.loss_backend,
     }
     if args.loop_diagnostics and cfg.core_layers > 0 and effective_loops >= 2:
-        report["loop_diagnostics"] = evaluate_loop_diagnostics(model, loader, device, dtype)
+        report["loop_diagnostics"] = evaluate_loop_diagnostics(
+            model, loader, device, dtype, num_loops_override=args.num_loops_override
+        )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

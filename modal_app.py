@@ -944,10 +944,13 @@ def evaluate_run(
     run_loop_ablation: bool = True,
     run_benchmarks: bool = True,
     benchmark_limit: Optional[int] = None,
+    num_loops_override: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Run frozen validation loss (R=configured + R=1 ablation) and 4 zero-shot benchmarks."""
+    """Run frozen validation loss (R=configured + R=1 ablation, or custom R override) and zero-shot benchmarks."""
     os.chdir(REMOTE_ROOT)
     run_name = validate_run_name(run_name)
+    if num_loops_override is not None and num_loops_override < 1:
+        raise ValueError("num_loops_override must be >= 1")
     data_vol.reload()
     runs_vol.reload()
 
@@ -957,25 +960,32 @@ def evaluate_run(
         raise FileNotFoundError(f"Checkpoint not found on Volume: {ckpt_path}")
 
     stem = Path(checkpoint_name).stem
-    suffix = "" if checkpoint_name == "final_l3_mix.pt" else f"_{stem}"
+    ckpt_suffix = "" if checkpoint_name == "final_l3_mix.pt" else f"_{stem}"
+    loop_suffix = "" if num_loops_override is None else f"_r{num_loops_override}"
+    suffix = f"{ckpt_suffix}{loop_suffix}"
 
     val_out = out_dir / f"validation{suffix}.json"
-    _run_checked(
-        [
-            sys.executable,
-            "-u",
-            "scripts/evaluate_loss.py",
-            "--checkpoint", str(ckpt_path),
-            "--data-dir", "baselines/validation",
-            "--batch-size", str(loss_batch_size),
-            "--loop-diagnostics",
-            "--out", str(val_out),
-        ]
-    )
+    val_cmd = [
+        sys.executable,
+        "-u",
+        "scripts/evaluate_loss.py",
+        "--checkpoint", str(ckpt_path),
+        "--data-dir", "baselines/validation",
+        "--batch-size", str(loss_batch_size),
+        "--loop-diagnostics",
+        "--out", str(val_out),
+    ]
+    if num_loops_override is not None:
+        val_cmd.extend(["--num-loops-override", str(num_loops_override)])
+    _run_checked(val_cmd)
     results: dict[str, Any] = {"validation": json.loads(val_out.read_text())}
 
-    if run_loop_ablation and results["validation"].get("num_loops_configured", 1) >= 2:
-        val_r1_out = out_dir / f"validation{suffix}_r1.json"
+    if (
+        num_loops_override is None
+        and run_loop_ablation
+        and results["validation"].get("num_loops_configured", 1) >= 2
+    ):
+        val_r1_out = out_dir / f"validation{ckpt_suffix}_r1.json"
         _run_checked(
             [
                 sys.executable,
@@ -1001,6 +1011,8 @@ def evaluate_run(
             "--batch-size", str(eval_batch_size),
             "--out", str(eval_out),
         ]
+        if num_loops_override is not None:
+            eval_cmd.extend(["--num-loops-override", str(num_loops_override)])
         if benchmark_limit is not None:
             eval_cmd.extend(["--limit", str(benchmark_limit)])
         _run_checked(eval_cmd)
@@ -1178,6 +1190,7 @@ def main(
             eval_batch_size=eval_batch_size,
             run_benchmarks=run_benchmarks,
             benchmark_limit=benchmark_limit,
+            num_loops_override=num_loops_override,
         )
         if spawn:
             call = fn.spawn(**kwargs)

@@ -13,4 +13,5 @@ __pycache__/
 *.tmp
 *.part
 ~$*
+
 # Supplied small baseline figures and JSON records remain versioned.

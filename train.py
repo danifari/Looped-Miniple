@@ -428,6 +428,7 @@ def evaluate_loop_diagnostics(
     loader: MemmapTokenLoader,
     device,
     dtype,
+    num_loops_override: int | None = None,
 ) -> dict[str, float]:
     """Compute loop recurrence diagnostics on raw_model outside torch.compile."""
     was_training = model.training
@@ -437,7 +438,11 @@ def evaluate_loop_diagnostics(
     try:
         x, _ = loader.next_batch(batch_size=min(4, loader.batch_size))
         with autocast_context(device, dtype):
-            _, stats = model._decoder(x, return_loop_stats=True)
+            _, stats = model._decoder(
+                x,
+                num_loops_override=num_loops_override,
+                return_loop_stats=True,
+            )
     finally:
         loader.load_state_dict(old_state)
         model.train(was_training)
